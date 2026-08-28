@@ -205,6 +205,187 @@ jobs:
           echo "🔍 Checking for accessibility attributes..."
           git diff origin/${{ github.base_ref }}...HEAD -- '*.tsx' '*.jsx' | grep -E 'aria-|role=' || echo "⚠️ Consider adding ARIA attributes for better accessibility"
 
+  # Job 5: TypeScript Type-Check (no-regression ratchet) — fixes #958
+  #
+  # Runs `tsc --noEmit` for both frontend and backend and enforces a
+  # no-regression rule: a PR may never increase the TypeScript error count
+  # compared to the base branch.  PRs that reduce the count are celebrated.
+  # This replaces the need for a static allowlist: the gate auto-tightens as
+  # the ~240-error backlog (see #958) is worked down.
+  #
+  # The job is NOT `continue-on-error` — it is a hard blocking gate.
+  type-check:
+    name: TypeScript Type-Check (no-regression)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          # Full history required so we can check out the base branch to
+          # measure its error count for the ratchet comparison.
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: cd frontend && npm ci
+
+      - name: Install backend dependencies
+        run: cd backend && npm ci
+
+      - name: Make ratchet script executable
+        run: chmod +x scripts/type-check-ratchet.sh
+
+      # ── Frontend ────────────────────────────────────────────────────────────
+      - name: Count frontend TypeScript errors (PR branch)
+        id: fe-pr-count
+        run: |
+          COUNT=$(cd frontend && npx tsc --noEmit 2>&1 | grep -cE 'error TS[0-9]+' || true)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Frontend (PR): $COUNT error(s)"
+
+      - name: Count frontend TypeScript errors (base branch)
+        id: fe-base-count
+        run: |
+          git fetch --quiet origin "${{ github.base_ref }}"
+          # Snapshot only the files tsc needs; restore afterwards
+          git stash --include-untracked --quiet || true
+          git checkout "origin/${{ github.base_ref }}" -- \
+            frontend/package.json frontend/tsconfig.json frontend/src || true
+          COUNT=$(cd frontend && npx tsc --noEmit 2>&1 | grep -cE 'error TS[0-9]+' || true)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Frontend (base): $COUNT error(s)"
+          git checkout HEAD -- frontend/package.json frontend/tsconfig.json frontend/src || true
+          git stash pop --quiet || true
+
+      - name: Enforce frontend type-check ratchet
+        run: |
+          BASE=${{ steps.fe-base-count.outputs.count }}
+          PR=${{ steps.fe-pr-count.outputs.count }}
+          NEW=$(( PR - BASE ))
+          echo "Frontend TypeScript errors — base: $BASE  PR: $PR  delta: $NEW"
+          if [ "$NEW" -gt 0 ]; then
+            echo ""
+            echo "❌ This PR introduces $NEW new TypeScript error(s) in frontend."
+            echo "   Resolve the new errors before merging."
+            echo "   (Pre-existing $BASE errors are tracked in issue #958 and do"
+            echo "    not need to be fixed in this PR.)"
+            echo ""
+            echo "── All current frontend errors ────────────────────────────"
+            cd frontend && npx tsc --noEmit 2>&1 | grep -E 'error TS[0-9]+' || true
+            exit 1
+          elif [ "$NEW" -lt 0 ]; then
+            FIXED=$(( -NEW ))
+            echo "✅ Frontend: PR fixes $FIXED error(s). Count: $BASE → $PR 🎉"
+          else
+            echo "✅ Frontend: no new TypeScript errors (count: $PR)."
+          fi
+
+      # ── Backend ─────────────────────────────────────────────────────────────
+      - name: Count backend TypeScript errors (PR branch)
+        id: be-pr-count
+        run: |
+          COUNT=$(cd backend && npx tsc --noEmit 2>&1 | grep -cE 'error TS[0-9]+' || true)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Backend (PR): $COUNT error(s)"
+
+      - name: Count backend TypeScript errors (base branch)
+        id: be-base-count
+        run: |
+          git fetch --quiet origin "${{ github.base_ref }}"
+          git stash --include-untracked --quiet || true
+          git checkout "origin/${{ github.base_ref }}" -- \
+            backend/package.json backend/tsconfig.json backend/src || true
+          COUNT=$(cd backend && npx tsc --noEmit 2>&1 | grep -cE 'error TS[0-9]+' || true)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Backend (base): $COUNT error(s)"
+          git checkout HEAD -- backend/package.json backend/tsconfig.json backend/src || true
+          git stash pop --quiet || true
+
+      - name: Enforce backend type-check ratchet
+        run: |
+          BASE=${{ steps.be-base-count.outputs.count }}
+          PR=${{ steps.be-pr-count.outputs.count }}
+          NEW=$(( PR - BASE ))
+          echo "Backend TypeScript errors — base: $BASE  PR: $PR  delta: $NEW"
+          if [ "$NEW" -gt 0 ]; then
+            echo ""
+            echo "❌ This PR introduces $NEW new TypeScript error(s) in backend."
+            echo "   Resolve the new errors before merging."
+            echo "   (Pre-existing $BASE errors are tracked in issue #958 and do"
+            echo "    not need to be fixed in this PR.)"
+            echo ""
+            echo "── All current backend errors ─────────────────────────────"
+            cd backend && npx tsc --noEmit 2>&1 | grep -E 'error TS[0-9]+' || true
+            exit 1
+          elif [ "$NEW" -lt 0 ]; then
+            FIXED=$(( -NEW ))
+            echo "✅ Backend: PR fixes $FIXED error(s). Count: $BASE → $PR 🎉"
+          else
+            echo "✅ Backend: no new TypeScript errors (count: $PR)."
+          fi
+
+      # ── Summary annotation on the PR ────────────────────────────────────────
+      - name: Annotate PR with type-check summary
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const feBase = parseInt('${{ steps.fe-base-count.outputs.count }}') || 0;
+            const fePr   = parseInt('${{ steps.fe-pr-count.outputs.count }}')   || 0;
+            const beBase = parseInt('${{ steps.be-base-count.outputs.count }}') || 0;
+            const bePr   = parseInt('${{ steps.be-pr-count.outputs.count }}')   || 0;
+
+            const fmt = (base, pr) => {
+              const delta = pr - base;
+              if (delta > 0)  return `❌ +${delta} new  (${base} → ${pr})`;
+              if (delta < 0)  return `✅ ${delta} fixed (${base} → ${pr})`;
+              return `✅ no change (${pr})`;
+            };
+
+            const body = [
+              '## 🔍 TypeScript Type-Check Results',
+              '',
+              '| Workspace | Base errors | PR errors | Delta |',
+              '|-----------|-------------|-----------|-------|',
+              `| \`frontend\` | ${feBase} | ${fePr} | ${fmt(feBase, fePr)} |`,
+              `| \`backend\`  | ${beBase} | ${bePr} | ${fmt(beBase, bePr)} |`,
+              '',
+              '> **Gate:** PRs may not introduce new TypeScript errors.',
+              '> Pre-existing errors are tracked in issue #958.',
+            ].join('\n');
+
+            // Upsert: update existing comment rather than spamming new ones
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c =>
+              c.user.login === 'github-actions[bot]' &&
+              c.body.includes('TypeScript Type-Check Results')
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
   # Job 5: Code Quality Checks
   quality-checks:
     name: Code Quality Checks
@@ -340,7 +521,7 @@ jobs:
   pr-summary:
     name: PR Summary
     runs-on: ubuntu-latest
-    needs: [issue-verification, test-coverage, quality-checks]
+    needs: [issue-verification, test-coverage, type-check, quality-checks]
     if: >
       always() &&
       github.event.pull_request.head.repo.full_name == github.repository
@@ -351,15 +532,16 @@ jobs:
         with:
           script: |
             const jobs = [
-              { name: 'Issue Verification', status: '${{ needs.issue-verification.result }}' },
-              { name: 'Test Coverage', status: '${{ needs.test-coverage.result }}' },
-              { name: 'Quality Checks', status: '${{ needs.quality-checks.result }}' }
+              { name: 'Issue Verification',            status: '${{ needs.issue-verification.result }}' },
+              { name: 'Test Coverage',                 status: '${{ needs.test-coverage.result }}' },
+              { name: 'TypeScript Type-Check',         status: '${{ needs.type-check.result }}' },
+              { name: 'Code Quality Checks',           status: '${{ needs.quality-checks.result }}' },
             ];
 
             let summary = '## 📋 PR Quality Check Summary\n\n';
 
             jobs.forEach(job => {
-              const icon = job.status === 'success' ? '✅' : 
+              const icon = job.status === 'success' ? '✅' :
                           job.status === 'failure' ? '❌' : '⚠️';
               summary += `${icon} **${job.name}**: ${job.status}\n`;
             });
@@ -368,6 +550,7 @@ jobs:
             summary += '💡 **Tips for a successful PR:**\n';
             summary += '- Link to an open issue using "Fixes #123"\n';
             summary += '- Ensure test coverage meets minimum threshold (70%)\n';
+            summary += '- Do not introduce new TypeScript errors (see #958)\n';
             summary += '- Remove console.log statements\n';
             summary += '- Add JSDoc comments for exported functions\n';
             summary += '- Update documentation if needed\n';
