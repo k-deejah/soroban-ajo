@@ -19,6 +19,12 @@ env:
 
 jobs:
   # Job 1: Lint and Type Check
+  #
+  # Type-check steps enforce a no-regression gate (issue #958): the full
+  # tsc --noEmit run is a hard blocking step with continue-on-error: false.
+  # The ratchet comparison against the base branch happens in pr-checks.yml
+  # (type-check job); here we simply ensure the check always runs and is
+  # never silently skipped on push to main/develop.
   lint-and-typecheck:
     name: Lint & Type Check
     runs-on: ubuntu-latest
@@ -33,14 +39,22 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      # Install each workspace independently so devDependencies (tsc, eslint)
+      # are guaranteed to be present regardless of npm workspaces hoisting.
+      - name: Install frontend dependencies
+        run: cd frontend && npm ci
+
+      - name: Install backend dependencies
+        run: cd backend && npm ci
 
       - name: Lint Frontend
         run: cd frontend && npx next lint --max-warnings 200
         continue-on-error: false
 
       - name: Type Check Frontend
+        # Runs tsc --noEmit — a hard blocking step (continue-on-error: false).
+        # New TypeScript errors added by a PR are caught here and in the
+        # ratchet job in pr-checks.yml. See issue #958.
         run: cd frontend && npm run type-check
         continue-on-error: false
 
@@ -49,6 +63,8 @@ jobs:
         continue-on-error: false
 
       - name: Type Check Backend
+        # Runs tsc --noEmit — a hard blocking step (continue-on-error: false).
+        # See issue #958.
         run: cd backend && npm run type-check
         continue-on-error: false
 
@@ -294,8 +310,11 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
-      - name: Install dependencies (monorepo)
-        run: npm ci
+      - name: Install dependencies (frontend)
+        run: cd frontend && npm ci
+
+      - name: Install dependencies (backend)
+        run: cd backend && npm ci
 
       - name: Run frontend unit tests with coverage
         run: |
